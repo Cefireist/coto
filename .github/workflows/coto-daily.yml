@@ -40,4 +40,4 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Run scraper and upload Parquet to Backblaze B2
-        run: python coto_api_scraper.py
+        run: python -m src.extract.coto_api_scraper

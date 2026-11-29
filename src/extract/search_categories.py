@@ -51,7 +51,10 @@ CATEGORIES_URL = "https://www.coto.com.ar/rest/model/atg/actors/cBackOfficeActor
 
 
 def main():
-    from coto_api_scraper import create_robust_session, make_safe_request
+    if __package__:
+        from .coto_api_scraper import create_robust_session, make_safe_request
+    else:
+        from coto_api_scraper import create_robust_session, make_safe_request
 
     session = create_robust_session()
     try:

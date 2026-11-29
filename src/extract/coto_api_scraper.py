@@ -199,11 +199,14 @@ def upload_parquet_to_b2(catalog_df, output_path):
 
 
 def main():
-    from search_categories import CATEGORIES_URL, get_level_one_categories
+    if __package__:
+        from .search_categories import CATEGORIES_URL, get_level_one_categories
+    else:
+        from search_categories import CATEGORIES_URL, get_level_one_categories
 
     capture_time = datetime.now().astimezone()
     filename_timestamp = capture_time.strftime("%Y%m%d_%H%M%S")
-    output_directory = Path(__file__).resolve().parent / "raw_db"
+    output_directory = Path(__file__).resolve().parents[2] / "raw_db"
     output_directory.mkdir(parents=True, exist_ok=True)
 
     session = create_robust_session()
