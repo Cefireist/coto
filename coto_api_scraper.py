@@ -109,13 +109,18 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
 
             response_json = make_safe_request(session, api_url, params)
 
-            if response_json is None:
+            if not isinstance(response_json, dict) or not response_json:
                 raise RuntimeError(
-                    f"Could not retrieve page {current_page} for category "
-                    f"{category_id}; the category will not be saved."
+                    f"Could not retrieve a valid JSON object on page {current_page} "
+                    f"for category {category_id}; the category will not be saved."
                 )
 
-            response_data = response_json.get('response', {})
+            response_data = response_json.get('response')
+            if not isinstance(response_data, dict):
+                raise RuntimeError(
+                    f"Invalid 'response' payload on page {current_page} for category "
+                    f"{category_id}; the category will not be saved."
+                )
 
             if current_page == 1:
                 total_products = response_data.get('total_num_results', 0)
@@ -139,7 +144,12 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
                 )
 
             for item in results:
-                raw_row = item.get('data', {}).copy()
+                if not isinstance(item, dict) or not isinstance(item.get('data'), dict):
+                    raise RuntimeError(
+                        f"Page {current_page} for category {category_id} returned "
+                        "an invalid product entry; the category will not be saved."
+                    )
+                raw_row = item['data'].copy()
                 raw_row['_capture_date'] = capture_date
                 raw_row['_capture_timestamp'] = capture_timestamp
                 raw_row['_queried_category_id'] = category_id
@@ -201,7 +211,7 @@ def main():
         categories = get_level_one_categories(
             session, CATEGORIES_URL, make_safe_request
         )
-        max_categories = os.getenv("MAX_CATEGORIES")
+        max_categories = os.getenv("MAX_CATEGORIES", "").strip()
         if max_categories:
             try:
                 max_categories = int(max_categories)

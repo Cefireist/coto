@@ -4,14 +4,22 @@ def get_level_one_categories(session, categories_url, make_request):
     (Level 1), excluding the "Ofertas" section and deduplicating IDs.
     """
     data = make_request(session, categories_url, params={})
-    if not data:
+    if not isinstance(data, dict) or not data:
         raise RuntimeError("Could not download Coto's category tree.")
 
     categories = []
     seen_ids = set()
 
-    for block in data.get("output", []):
-        top = block.get("topLevelCategory", {})
+    output = data.get("output") or []
+    if not isinstance(output, list):
+        raise RuntimeError("Invalid category tree format: 'output' is not a list.")
+
+    for block in output:
+        if not isinstance(block, dict):
+            continue
+        top = block.get("topLevelCategory") or {}
+        if not isinstance(top, dict):
+            continue
         top_id = str(top.get("categoryId", ""))
         top_name = top.get("displayName", "")
 
@@ -19,7 +27,13 @@ def get_level_one_categories(session, categories_url, make_request):
         if not top_id.startswith("catv"):
             continue
 
-        for subcategory in top.get("subCategories", []):
+        subcategories = top.get("subCategories") or []
+        if not isinstance(subcategories, list):
+            continue
+
+        for subcategory in subcategories:
+            if not isinstance(subcategory, dict):
+                continue
             category_id = str(subcategory.get("categoryId", ""))
             if category_id.startswith("catv") and category_id not in seen_ids:
                 seen_ids.add(category_id)
