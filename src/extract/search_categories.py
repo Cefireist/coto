@@ -44,6 +44,9 @@ def get_level_one_categories(session, categories_url, make_request):
                     "web_url": f"https://www.cotodigital.com.ar/sitios/cdigi/{subcategory.get('navigationState', '')}"
                 })
 
+    if not categories:
+        raise RuntimeError("No valid 'catv' categories were found in Coto's category tree.")
+
     return categories
 
 

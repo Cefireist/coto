@@ -2,8 +2,9 @@ name: Daily Coto Scraper
 
 on:
   schedule:
-    # GitHub Actions uses UTC: 06:00 UTC is 03:00 in Argentina (UTC-3).
-    - cron: "0 6 * * *"
+    # GitHub Actions uses UTC: 07:37 UTC is 04:37 in Argentina (UTC-3).
+    # Off-minute scheduling avoids top-of-the-hour cron queue congestion and runs overnight.
+    - cron: "37 7 * * *"
   workflow_dispatch:
     inputs:
       max_categories:
@@ -18,6 +19,7 @@ permissions:
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     env:
       TZ: America/Argentina/Buenos_Aires
       B2_KEY_ID: ${{ secrets.B2_KEY_ID }}

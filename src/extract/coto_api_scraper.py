@@ -122,33 +122,59 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
                     f"{category_id}; the category will not be saved."
                 )
 
+            reported_total = response_data.get('total_num_results', total_products)
             if current_page == 1:
-                total_products = response_data.get('total_num_results', 0)
+                total_products = reported_total
                 total_pages = max(1, math.ceil(total_products / products_per_page))
                 logging.info(
                     f"  Total reported by Coto: {total_products} products "
                     f"({total_pages} pages)."
                 )
+            elif reported_total != total_products:
+                logging.warning(
+                    f"  Total reported by Coto changed mid-scrape for {category_id}: "
+                    f"{total_products} -> {reported_total}."
+                )
+                total_products = reported_total
+                total_pages = max(1, math.ceil(total_products / products_per_page))
 
             results = response_data.get('results', [])
-            expected_results = min(
-                products_per_page,
-                total_products - (current_page - 1) * products_per_page,
-            )
-            if not isinstance(results, list) or len(results) != expected_results:
-                actual_count = len(results) if isinstance(results, list) else "invalid"
+            if not isinstance(results, list):
                 raise RuntimeError(
                     f"Page {current_page} for category {category_id} returned "
-                    f"{actual_count} products; expected {expected_results}. "
-                    "The category will not be saved."
+                    "an invalid 'results' payload; the category will not be saved."
                 )
 
-            for item in results:
-                if not isinstance(item, dict) or not isinstance(item.get('data'), dict):
+            expected_results = min(
+                products_per_page,
+                max(0, total_products - (current_page - 1) * products_per_page),
+            )
+            if len(results) != expected_results:
+                if expected_results > 0 and len(results) == 0:
                     raise RuntimeError(
                         f"Page {current_page} for category {category_id} returned "
-                        "an invalid product entry; the category will not be saved."
+                        f"0 products; expected {expected_results}. "
+                        "The category will not be saved."
                     )
+                if current_page < total_pages:
+                    raise RuntimeError(
+                        f"Page {current_page} for category {category_id} returned "
+                        f"{len(results)} products; expected {expected_results}. "
+                        "The category will not be saved."
+                    )
+                logging.warning(
+                    f"Final page {current_page} for category {category_id} returned "
+                    f"{len(results)} products; expected {expected_results}. "
+                    "Saving available products."
+                )
+
+            for item_index, item in enumerate(results):
+                if not isinstance(item, dict) or not isinstance(item.get('data'), dict):
+                    logging.warning(
+                        f"Skipping invalid product entry at index {item_index} "
+                        f"on page {current_page} for category {category_id}."
+                    )
+                    continue
                 raw_row = item['data'].copy()
                 raw_row['_capture_date'] = capture_date
                 raw_row['_capture_timestamp'] = capture_timestamp
@@ -198,6 +224,42 @@ def upload_parquet_to_b2(catalog_df, output_path):
     logging.info("Parquet uploaded to Backblaze B2: %s", b2_path)
 
 
+def write_github_step_summary(
+    successful_categories,
+    empty_categories,
+    failed_category_details,
+    total_rows,
+    unique_skus,
+    output_path=None,
+):
+    """Write a run summary to GitHub Actions Step Summary when available."""
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+
+    status = (
+        "Partial success (some categories failed)"
+        if failed_category_details
+        else "Success"
+    )
+    lines = [
+        f"### Daily Coto Scraper: {status}",
+        "",
+        f"- **Successful categories:** {successful_categories}",
+        f"- **Empty categories:** {empty_categories}",
+        f"- **Failed categories:** {len(failed_category_details)}",
+        f"- **Saved observations:** {total_rows}",
+        f"- **Unique SKUs:** {unique_skus}",
+        f"- **Output file:** `{output_path.name if output_path else 'None'}`",
+    ]
+    if failed_category_details:
+        lines.extend(["", "#### Failed Categories"])
+        lines.extend(f"- {detail}" for detail in failed_category_details)
+
+    with open(summary_path, "a", encoding="utf-8") as summary_file:
+        summary_file.write("\n".join(lines) + "\n")
+
+
 def main():
     if __package__:
         from .search_categories import CATEGORIES_URL, get_level_one_categories
@@ -228,7 +290,7 @@ def main():
         logging.info(f"Found {len(categories)} categories. Starting product extraction.")
 
         successful_categories = 0
-        failed_categories = 0
+        failed_category_details = []
         empty_categories = 0
         category_dataframes = []
         for index, category in enumerate(categories):
@@ -237,21 +299,40 @@ def main():
 
             category_id = category["category_id"]
             category_name = category["subcategory"]
+            department_name = category["department"]
             logging.info(
                 f"Category {index + 1}/{len(categories)}: "
-                f"{category['department']} > {category_name} ({category_id})"
+                f"{department_name} > {category_name} ({category_id})"
             )
 
-            try:
-                category_df = scrape_category_raw(
-                    category["web_url"],
-                    capture_time,
-                    delay_seconds=0.5,
-                    session=session,
-                )
-            except RuntimeError as error:
-                failed_categories += 1
-                logging.error("%s", error)
+            category_df = None
+            max_category_attempts = 2
+            for attempt in range(1, max_category_attempts + 1):
+                try:
+                    category_df = scrape_category_raw(
+                        category["web_url"],
+                        capture_time,
+                        delay_seconds=0.5,
+                        session=session,
+                    )
+                    break
+                except Exception as error:
+                    if attempt == max_category_attempts:
+                        detail = f"{department_name} > {category_name} ({category_id}): {error}"
+                        failed_category_details.append(detail)
+                        logging.error("Category failed permanently: %s", detail)
+                        category_df = None
+                    else:
+                        logging.warning(
+                            "Category %s failed on attempt %s/%s (%s). Retrying in 5s...",
+                            category_id,
+                            attempt,
+                            max_category_attempts,
+                            error,
+                        )
+                        time.sleep(5)
+
+            if category_df is None:
                 continue
 
             if category_df.empty:
@@ -271,15 +352,15 @@ def main():
     finally:
         session.close()
 
-    if failed_categories:
-        raise RuntimeError(
-            f"{failed_categories} categories failed. The daily Parquet file "
-            "was not created because the catalog extraction is incomplete."
-        )
-
     if not category_dataframes:
-        logging.error("No products were extracted. The Parquet file will not be created.")
-        return
+        write_github_step_summary(
+            successful_categories,
+            empty_categories,
+            failed_category_details,
+            total_rows=0,
+            unique_skus=0,
+        )
+        raise RuntimeError("No products were extracted. The Parquet file will not be created.")
 
     catalog_df = pd.concat(category_dataframes, ignore_index=True)
     if "sku_id" not in catalog_df.columns:
@@ -292,12 +373,30 @@ def main():
     catalog_df.to_parquet(output_path, index=False, compression="zstd")
     upload_parquet_to_b2(catalog_df, output_path)
 
+    unique_skus = catalog_df["sku_id"].nunique()
+    write_github_step_summary(
+        successful_categories,
+        empty_categories,
+        failed_category_details,
+        total_rows=len(catalog_df),
+        unique_skus=unique_skus,
+        output_path=output_path,
+    )
+
     logging.info(
         f"Extraction finished: {successful_categories} categories with products, "
         f"{empty_categories} categories were empty, "
+        f"{len(failed_category_details)} categories failed, "
         f"{len(catalog_df)} product-category observations saved to {output_path} "
-        f"({catalog_df['sku_id'].nunique()} unique SKUs)."
+        f"({unique_skus} unique SKUs)."
     )
+
+    if failed_category_details:
+        raise RuntimeError(
+            f"{len(failed_category_details)} categories failed, but the partial "
+            f"Parquet file was saved and uploaded ({output_path.name}): "
+            + "; ".join(failed_category_details)
+        )
 
 
 if __name__ == "__main__":
