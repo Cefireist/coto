@@ -97,7 +97,7 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
     raw_records = []
     current_page = 1
     total_pages = 1
-    failed_pages = []
+    total_products = 0
 
     logging.info(f"Starting extraction for category: {category_id}")
 
@@ -109,15 +109,10 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
             response_json = make_safe_request(session, api_url, params)
 
             if response_json is None:
-                failed_pages.append(current_page)
-                if current_page == 1:
-                    logging.error(
-                        f"Could not retrieve page 1 for category {category_id}. "
-                        "Aborting category."
-                    )
-                    break
-                current_page += 1
-                continue
+                raise RuntimeError(
+                    f"Could not retrieve page {current_page} for category "
+                    f"{category_id}; the category will not be saved."
+                )
 
             response_data = response_json.get('response', {})
 
@@ -130,8 +125,17 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
                 )
 
             results = response_data.get('results', [])
-            if not results:
-                break
+            expected_results = min(
+                products_per_page,
+                total_products - (current_page - 1) * products_per_page,
+            )
+            if not isinstance(results, list) or len(results) != expected_results:
+                actual_count = len(results) if isinstance(results, list) else "invalid"
+                raise RuntimeError(
+                    f"Page {current_page} for category {category_id} returned "
+                    f"{actual_count} products; expected {expected_results}. "
+                    "The category will not be saved."
+                )
 
             for item in results:
                 raw_row = item.get('data', {}).copy()
@@ -147,44 +151,94 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
         if close_session_at_end:
             session.close()
 
-    if failed_pages:
-        logging.warning(
-            f"Category {category_id} finished with failed pages: {failed_pages}"
-        )
+    return pd.DataFrame(raw_records)
 
-    raw_df = pd.DataFrame(raw_records)
-
-    if not raw_df.empty and 'sku_id' in raw_df.columns:
-        rows_before_deduplication = len(raw_df)
-        raw_df = raw_df.drop_duplicates(subset=['sku_id'], keep='first')
-        logging.info(
-            f"Removed overlapping products: {rows_before_deduplication} "
-            f"-> {len(raw_df)} unique products."
-        )
-
-    return raw_df
-
-if __name__ == "__main__":
-    golosinas_url = "https://www.cotodigital.com.ar/sitios/cdigi/productos/categorias/catalogo-almac%C3%A9n-golosinas/catv00003539"
+def main():
+    from search_categories import CATEGORIES_URL, get_level_one_categories
 
     capture_time = datetime.now().astimezone()
-    golosinas_df = scrape_category_raw(golosinas_url, capture_time, delay_seconds=0.5)
+    filename_timestamp = capture_time.strftime("%Y%m%d_%H%M%S")
+    output_directory = Path(__file__).resolve().parent / "raw_db"
+    output_directory.mkdir(parents=True, exist_ok=True)
 
-    if golosinas_df.empty:
-        logging.error("No data was extracted. The Parquet file will not be created.")
-    else:
-        output_directory = Path(__file__).resolve().parent / "raw_db"
-        output_directory.mkdir(parents=True, exist_ok=True)
-        filename_timestamp = capture_time.strftime("%Y%m%d_%H%M%S")
-        output_path = output_directory / f"coto_raw_golosinas_{filename_timestamp}.parquet"
-
-        object_columns = golosinas_df.select_dtypes(include=["object"]).columns
-        golosinas_df[object_columns] = golosinas_df[object_columns].astype("string")
-
-        golosinas_df.to_parquet(output_path, index=False)
-
-        logging.info(f"File saved successfully: {output_path}")
-        logging.info(
-            f"Captured {len(golosinas_df.columns)} columns: "
-            f"{list(golosinas_df.columns)}"
+    session = create_robust_session()
+    try:
+        categories = get_level_one_categories(
+            session, CATEGORIES_URL, make_safe_request
         )
+        logging.info(f"Found {len(categories)} categories. Starting product extraction.")
+
+        successful_categories = 0
+        failed_categories = 0
+        empty_categories = 0
+        category_dataframes = []
+        for index, category in enumerate(categories):
+            if index > 0:
+                time.sleep(0.5)
+
+            category_id = category["category_id"]
+            category_name = category["subcategory"]
+            logging.info(
+                f"Category {index + 1}/{len(categories)}: "
+                f"{category['department']} > {category_name} ({category_id})"
+            )
+
+            try:
+                category_df = scrape_category_raw(
+                    category["web_url"],
+                    capture_time,
+                    delay_seconds=0.5,
+                    session=session,
+                )
+            except RuntimeError as error:
+                failed_categories += 1
+                logging.error("%s", error)
+                continue
+
+            if category_df.empty:
+                empty_categories += 1
+                logging.warning(
+                    f"No products returned for {category_name} ({category_id}); "
+                    "no file will be created."
+                )
+                continue
+
+            category_dataframes.append(category_df)
+            successful_categories += 1
+            logging.info(
+                f"Retrieved {len(category_df)} products for {category_name} "
+                f"({category_id})."
+            )
+    finally:
+        session.close()
+
+    if failed_categories:
+        raise RuntimeError(
+            f"{failed_categories} categories failed. The daily Parquet file "
+            "was not created because the catalog extraction is incomplete."
+        )
+
+    if not category_dataframes:
+        logging.error("No products were extracted. The Parquet file will not be created.")
+        return
+
+    catalog_df = pd.concat(category_dataframes, ignore_index=True)
+    if "sku_id" not in catalog_df.columns:
+        raise ValueError("The extracted data does not contain the required 'sku_id' column.")
+
+    object_columns = catalog_df.select_dtypes(include=["object"]).columns
+    catalog_df[object_columns] = catalog_df[object_columns].astype("string")
+
+    output_path = output_directory / f"coto_raw_catalog_{filename_timestamp}.parquet"
+    catalog_df.to_parquet(output_path, index=False)
+
+    logging.info(
+        f"Extraction finished: {successful_categories} categories with products, "
+        f"{empty_categories} categories were empty, "
+        f"{len(catalog_df)} product-category observations saved to {output_path} "
+        f"({catalog_df['sku_id'].nunique()} unique SKUs)."
+    )
+
+
+if __name__ == "__main__":
+    main()
