@@ -1,3 +1,4 @@
+import os
 import re
 import math
 import time
@@ -153,6 +154,40 @@ def scrape_category_raw(web_url, capture_time=None, delay_seconds=0.5, session=N
 
     return pd.DataFrame(raw_records)
 
+def upload_parquet_to_b2(catalog_df, output_path):
+    required_settings = {
+        "B2_KEY_ID": os.getenv("B2_KEY_ID"),
+        "B2_APPLICATION_KEY": os.getenv("B2_APPLICATION_KEY"),
+        "B2_ENDPOINT_URL": os.getenv("B2_ENDPOINT_URL"),
+        "B2_BUCKET_NAME": os.getenv("B2_BUCKET_NAME"),
+    }
+    missing_settings = [
+        name for name, value in required_settings.items() if not value
+    ]
+
+    if missing_settings:
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            raise RuntimeError(
+                "Missing Backblaze configuration: "
+                + ", ".join(missing_settings)
+            )
+        logging.warning(
+            "Backblaze upload skipped; missing configuration: %s",
+            ", ".join(missing_settings),
+        )
+        return
+
+    storage_opts = {
+        "key": os.environ["B2_KEY_ID"],
+        "secret": os.environ["B2_APPLICATION_KEY"],
+        "client_kwargs": {"endpoint_url": os.environ["B2_ENDPOINT_URL"]},
+    }
+    bucket_name = os.environ["B2_BUCKET_NAME"]
+    b2_path = f"s3://{bucket_name}/raw_db/{output_path.name}"
+    catalog_df.to_parquet(b2_path, index=False, storage_options=storage_opts, compression="zstd")
+    logging.info("Parquet uploaded to Backblaze B2: %s", b2_path)
+
+
 def main():
     from search_categories import CATEGORIES_URL, get_level_one_categories
 
@@ -166,6 +201,17 @@ def main():
         categories = get_level_one_categories(
             session, CATEGORIES_URL, make_safe_request
         )
+        max_categories = os.getenv("MAX_CATEGORIES")
+        if max_categories:
+            try:
+                max_categories = int(max_categories)
+            except ValueError as error:
+                raise ValueError("MAX_CATEGORIES must be a positive integer.") from error
+            if max_categories < 1:
+                raise ValueError("MAX_CATEGORIES must be a positive integer.")
+            categories = categories[:max_categories]
+            logging.info("Limiting extraction to %s categories.", len(categories))
+
         logging.info(f"Found {len(categories)} categories. Starting product extraction.")
 
         successful_categories = 0
@@ -230,7 +276,8 @@ def main():
     catalog_df[object_columns] = catalog_df[object_columns].astype("string")
 
     output_path = output_directory / f"coto_raw_catalog_{filename_timestamp}.parquet"
-    catalog_df.to_parquet(output_path, index=False)
+    catalog_df.to_parquet(output_path, index=False, compression="zstd")
+    upload_parquet_to_b2(catalog_df, output_path)
 
     logging.info(
         f"Extraction finished: {successful_categories} categories with products, "
