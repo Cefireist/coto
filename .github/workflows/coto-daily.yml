@@ -1,10 +1,6 @@
 name: Daily Coto Scraper
 
 on:
-  schedule:
-    # GitHub Actions uses UTC: 07:37 UTC is 04:37 in Argentina (UTC-3).
-    # Off-minute scheduling avoids top-of-the-hour cron queue congestion and runs overnight.
-    - cron: "37 7 * * *"
   workflow_dispatch:
     inputs:
       max_categories:
@@ -15,6 +11,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: daily-coto-scraper
+  cancel-in-progress: false
 
 jobs:
   run-scraper:
